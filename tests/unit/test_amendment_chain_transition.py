@@ -11,15 +11,23 @@ from pathlib import Path
 
 import pytest
 
-SOURCE = Path(__file__).resolve().parents[2] / ".agent-context/scripts/reopen_plan_amendment.py"
+SOURCE_RELPATH = ".agent-context/scripts/reopen_plan_amendment.py"
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / SOURCE_RELPATH
 
-pytestmark = pytest.mark.skipif(
-    not SOURCE.parent.is_dir(),
-    reason=(
-        ".agent-context/scripts/ is absent on this branch (agent-pipeline tooling "
-        "is not part of the RAG project); these tests exercise that tooling only"
-    ),
-)
+
+def _legacy_skip_mark(root: Path) -> pytest.MarkDecorator:
+    """Skip unless the exact required legacy source is a regular file under ``root``."""
+    return pytest.mark.skipif(
+        not (root / SOURCE_RELPATH).is_file(),
+        reason=(
+            f"required legacy source file {SOURCE_RELPATH} is missing (agent-pipeline "
+            "tooling is not part of the RAG project); these tests exercise that file only"
+        ),
+    )
+
+
+pytestmark = _legacy_skip_mark(ROOT)
 BLOCKED = "msg-explore-blocked"
 
 
