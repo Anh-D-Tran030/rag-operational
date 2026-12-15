@@ -112,3 +112,75 @@ def test_record_counts_one_bounded_label_and_logs_trace_span():
     assert span["name"] == "faithfulness_gate"
     assert span["output"] == {"outcome": "timeout", "exception_class": "TimeoutError"}
     assert rag_faithfulness_gate_total._labelnames == ("outcome",)
+
+
+# --- Evaluation-only call recorder (default None) --------------------------------
+
+
+async def _judge_recorded(recorder, evidence: str = "The venue opened at 9pm.",
+                          api_key: str = "test-key"):
+    return await check_faithfulness(
+        answer="The venue opened at 9pm.", evidence=evidence, model=_MODEL,
+        api_key=api_key, base_url=_BASE_URL, call_recorder=recorder,
+    )
+
+
+def test_call_recorder_is_keyword_only_and_defaults_to_none():
+    import inspect
+
+    param = inspect.signature(check_faithfulness).parameters["call_recorder"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert param.default is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reply", "outcome"), [("yes", "passed"), ("no", "rejected")])
+async def test_recorder_receives_the_model_when_the_judge_is_called(reply, outcome):
+    recorded: list[str] = []
+    with patch("src.generation.faithfulness_gate.chat", AsyncMock(return_value=reply)):
+        decision = await _judge_recorded(recorded.append)
+    assert decision.outcome == outcome
+    assert recorded == [_MODEL]
+
+
+@pytest.mark.asyncio
+async def test_recorder_runs_before_chat_so_a_provider_exception_keeps_the_record():
+    order: list[str] = []
+
+    async def failing_chat(**kwargs):
+        order.append("chat")
+        raise ConnectionError("refused")
+
+    with patch("src.generation.faithfulness_gate.chat", failing_chat):
+        decision = await _judge_recorded(lambda model: order.append(f"record:{model}"))
+    assert decision == GateDecision("judge_error", "ConnectionError")
+    assert order == [f"record:{_MODEL}", "chat"]
+
+
+@pytest.mark.asyncio
+async def test_recorder_keeps_the_record_when_chat_is_cancelled():
+    import asyncio
+
+    recorded: list[str] = []
+
+    async def hanging_chat(**kwargs):
+        await asyncio.Event().wait()
+
+    with patch("src.generation.faithfulness_gate.chat", hanging_chat):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(_judge_recorded(recorded.append), timeout=0.05)
+    assert recorded == [_MODEL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("evidence", "api_key", "outcome"),
+    [("  ", "test-key", "skipped_no_context"), ("The venue opened.", "", "skipped_no_api_key")],
+)
+async def test_recorder_is_not_called_when_the_judge_is_skipped(evidence, api_key, outcome):
+    recorded: list[str] = []
+    with patch("src.generation.faithfulness_gate.chat", AsyncMock()) as chat:
+        decision = await _judge_recorded(recorded.append, evidence=evidence, api_key=api_key)
+    assert decision.outcome == outcome
+    chat.assert_not_awaited()
+    assert recorded == []

@@ -15,6 +15,8 @@ output or evidence.
 
 from __future__ import annotations
 
+from typing import Callable
+
 from src.generation.alignment_constraints import hard_constraint_decision
 from src.generation.alignment_evidence import render_bounded_evidence
 from src.generation.alignment_types import (
@@ -45,6 +47,8 @@ async def check_alignment(
     api_key: str,
     base_url: str,
     token_budget: int = 4000,
+    *,
+    call_recorder: Callable[[str], None] | None = None,
 ) -> AlignmentDecision:
     """Ask whether the evidence used to answer concerns the requested entity/date/role.
 
@@ -53,6 +57,13 @@ async def check_alignment(
     role/date/venue defers straight to the semantic judge. The judge's yes
     cannot override a hard mismatch because a hard mismatch already returned
     before the judge is called.
+
+    `call_recorder` is an internal, evaluation-only hook (default None, which
+    records nothing and changes nothing). It receives the resolved judge model
+    id at the `chat` call boundary, immediately before the provider call is
+    issued, so a provider exception or an outer timeout after that point still
+    leaves the attempted model recorded, and a path that returns before the
+    judge (hard constraint, no key, no/truncated evidence) records nothing.
     """
     hard = hard_constraint_decision(query, sql_result, filters)
     if hard is not None:
@@ -88,6 +99,8 @@ async def check_alignment(
         "and operation as the question — not a similar-looking but different one? "
         "Reply with exactly one word: yes or no."
     )
+    if call_recorder is not None:
+        call_recorder(model)
     try:
         raw = await chat(
             prompt=prompt,

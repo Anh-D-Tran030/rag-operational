@@ -5,6 +5,8 @@ import asyncio
 import logging
 import re
 import time
+from dataclasses import dataclass, field
+from typing import Callable
 
 from qdrant_client import AsyncQdrantClient
 
@@ -24,7 +26,7 @@ from src.generation.faithfulness_gate import (
 )
 from src.generation.generation_result import GenerationResult, parse_generation_result
 from src.generation.local_llm import generate_local
-from src.generation.prompts import build_hybrid_prompt, build_vector_rag_prompt
+from src.generation.prompts import RenderedPrompt, render_hybrid_prompt, render_vector_rag_prompt
 from src.generation.router import classify_intent
 from src.guardrails.pii_redactor import redact_pii
 from src.ingestion.anchors import row_anchor
@@ -63,6 +65,100 @@ _SQL_ATTRIBUTED_MS = ("generation_ms", "validation_ms", "execution_ms")
 _BARE_YES_NO = re.compile(r"^\s*(yes|no)[.!]?\s*$", re.IGNORECASE)
 
 
+# Stable reasons final generation was never called, recorded in EvalEvidence.
+GENERATION_SKIP_REASONS = ("cache_hit", "schema_guard", "no_context", "direct_sql_answer")
+
+
+@dataclass
+class EvalEvidence:
+    """Evaluation-only sink filled by ``handle_query`` when a caller passes one.
+
+    It is never merged into the returned response, never written to the
+    semantic cache and never reachable from the public /query route, which does
+    not pass one. Lightweight metadata (stages, models, cache_hit) is always
+    recorded; the complete generation context blocks are captured only when
+    ``capture_generation_contexts`` is explicitly True.
+
+    ``models`` maps a stage to the resolved model id(s) whose provider call was
+    issued for this request (an attempt that later failed still counts). For
+    the alignment and faithfulness gates, both the ``stages`` entry and the
+    ``models`` id are written by the gates themselves, through
+    ``gate_recorder``, at their ``chat`` call boundary -- never inferred from a
+    returned gate outcome, so a gate stage always has a matching model id.
+
+    ``generation_skipped_reason`` names the early exit that meant final
+    generation was never called (one of ``GENERATION_SKIP_REASONS``); it stays
+    None when generation ran.
+    """
+
+    capture_generation_contexts: bool = False
+    cache_hit: bool | None = None
+    stages: list[str] = field(default_factory=list)
+    models: dict[str, str | list[str]] = field(default_factory=dict)
+    generation_prompt_built: bool = False
+    generation_contexts: list[str] | None = None
+    generation_skipped_reason: str | None = None
+
+    def ran(self, stage: str) -> None:
+        if stage not in self.stages:
+            self.stages.append(stage)
+
+    def gate_recorder(self, stage: str) -> Callable[[str], None]:
+        """A gate ``call_recorder`` that marks `stage` and records its model id.
+
+        The gate invokes it only at its ``chat`` call boundary, so a gate that
+        returns earlier (hard constraint, no key, no/truncated evidence)
+        appears in neither ``stages`` nor ``models``.
+        """
+
+        def _record(model: str) -> None:
+            self.ran(stage)
+            self.models[stage] = model
+
+        return _record
+
+    def skipped_generation(self, reason: str) -> None:
+        if reason not in GENERATION_SKIP_REASONS:
+            raise ValueError(f"unknown generation skip reason: {reason!r}")
+        self.generation_skipped_reason = reason
+
+    def as_dict(self) -> dict:
+        return {
+            "capture_generation_contexts": self.capture_generation_contexts,
+            "cache_hit": self.cache_hit,
+            "stages": list(self.stages),
+            "models": {k: (list(v) if isinstance(v, list) else v) for k, v in self.models.items()},
+            "generation_prompt_built": self.generation_prompt_built,
+            "generation_skipped_reason": self.generation_skipped_reason,
+            "generation_contexts": (
+                None if self.generation_contexts is None else list(self.generation_contexts)
+            ),
+        }
+
+
+def _sql_candidate_models(sql_result: dict | None) -> list[str]:
+    """Distinct models of SQL candidate provider calls that were actually issued."""
+    calls = ((sql_result or {}).get("latency") or {}).get("candidate_llm_calls") or []
+    models: list[str] = []
+    for call in calls:
+        model = call.get("model") if isinstance(call, dict) else None
+        if isinstance(model, str) and model and model not in models:
+            models.append(model)
+    return models
+
+
+def _gate_recorder_kwargs(ev: EvalEvidence | None, stage: str) -> dict:
+    """The gate's optional call recorder, passed only when evaluation asked for one.
+
+    Without a sink the gate is called exactly as before (no extra argument).
+    Nothing is recorded here: both the stage and its model id are written only
+    when the gate invokes the recorder at its `chat` call boundary.
+    """
+    if ev is None:
+        return {}
+    return {"call_recorder": ev.gate_recorder(stage)}
+
+
 def _is_bare_yes_no(answer: str) -> bool:
     return bool(_BARE_YES_NO.fullmatch(answer))
 
@@ -97,6 +193,8 @@ async def handle_query(
     tracer: RAGTracer,
     cache: SemanticCache,
     filters: dict | None = None,
+    *,
+    eval_evidence: EvalEvidence | None = None,
 ) -> dict:
     """Handle a user query end-to-end and return a structured response.
 
@@ -113,7 +211,12 @@ async def handle_query(
       {answer, citations, trace_id, route, tool, latency_ms, latency_components}
       plus the internal `faithfulness_gate` decision, which is never cached and
       never exposed by the public /query schema.
+
+    `eval_evidence` is an evaluation-only sink (see `EvalEvidence`). It never
+    changes routing, prompts, gates, caching or the returned dict; omitting it
+    (the default, and what the API route does) records nothing.
     """
+    ev = eval_evidence
     t_total = time.monotonic()
 
     # Redact PII before cache lookup so cached entries never contain raw PII.
@@ -133,6 +236,9 @@ async def handle_query(
     # strings, 0/1, None) is a miss that re-enters routing and the gates, never
     # inferred from the answer's prose.
     if isinstance(cached, dict) and isinstance(cached.get("abstained"), bool):
+        if ev is not None:
+            ev.cache_hit = True
+            ev.skipped_generation("cache_hit")
         # Use the explicit flag recorded when this entry was written, never a
         # prose guess: a stored answer that happens to start with "insufficient"
         # is not necessarily an abstention, and vice versa.
@@ -140,6 +246,8 @@ async def handle_query(
             return {**cached, "citations": []}
         return cached
 
+    if ev is not None:
+        ev.cache_hit = False
     trace_id, trace_obj = tracer.start_trace(name="query", user_query=query)
     tracer.log_span(
         trace_obj=trace_obj,
@@ -151,9 +259,14 @@ async def handle_query(
     )
 
     t0 = time.monotonic()
+    router_config = settings.local_llm(settings.router_model)
+    if ev is not None:
+        # classify_intent always issues its provider call (failure falls back).
+        ev.ran("router")
+        ev.models["router"] = router_config.model
     try:
         intent = await asyncio.wait_for(
-            classify_intent(query, settings.local_llm(settings.router_model)),
+            classify_intent(query, router_config),
             timeout=ROUTER_TIMEOUT_S,
         )
         router_timed_out = False
@@ -203,6 +316,13 @@ async def handle_query(
             filters=filters,
         )
         rag_latency_by_component.labels(component="retrieval").observe(time.monotonic() - t0)
+        if ev is not None:
+            ev.ran("retrieval")
+            retrieval_models = retrieval_metadata.get("models") or {}
+            if isinstance(retrieval_models, dict):
+                ev.models.update({
+                    str(k): str(v) for k, v in retrieval_models.items() if isinstance(v, str)
+                })
         lc["retrieval_ms"] = retrieval_metadata.get("retrieval_ms", 0.0)
         lc["reranking_ms"] = retrieval_metadata.get("reranking_ms", 0.0)
         citations = [
@@ -228,6 +348,9 @@ async def handle_query(
         t0 = time.monotonic()
         schema_started = time.monotonic()
         embedding_started = time.monotonic()
+        if ev is not None:
+            ev.ran("sql_schema_linking")
+            ev.models["embedding"] = settings.embedding_model
         try:
             query_embedding = await asyncio.wait_for(
                 embed_query(query, settings.embedding_model), timeout=SCHEMA_EMBED_TIMEOUT_S
@@ -271,11 +394,18 @@ async def handle_query(
             simple_sql=tool == "text_to_sql" and complexity == "simple",
         )
         rag_latency_by_component.labels(component="sql").observe(time.monotonic() - t0)
+        if ev is not None:
+            ev.ran("sql")
+            sql_models = _sql_candidate_models(sql_result)
+            if sql_models:
+                ev.models["sql_candidate"] = sql_models
         lc["sql"] = sql_result.get("latency", {})
         if sql_result.get("schema_status") in {
             "unsupported_by_schema", "partial_schema_support",
         }:
             answer = f"insufficient context: {sql_result['explanation']}"
+            if ev is not None:
+                ev.skipped_generation("schema_guard")
             tracer.end_trace(trace_obj, output=answer, usage={})
             return _respond(
                 answer, [], rows=[], schema_status=sql_result["schema_status"],
@@ -306,6 +436,8 @@ async def handle_query(
 
     if not chunks and (not sql_result or not sql_result.get("rows")):
         gate = GateDecision("skipped_no_context")  # the generator is never called
+        if ev is not None:
+            ev.skipped_generation("no_context")
         record_gate_decision(gate, tracer, trace_obj, 0.0)
         tracer.end_trace(trace_obj, output="insufficient context", usage={})
         return {**_respond("insufficient context", []), "faithfulness_gate": gate.as_dict()}
@@ -316,6 +448,7 @@ async def handle_query(
         else None
     )
     prompt = ""
+    rendered: RenderedPrompt | None = None
     # Set only when the generator itself signalled/failed to answer: an explicit
     # is_abstention=true, or a malformed/timed-out reply. Distinct from a later
     # alignment/faithfulness rejection, which produces GATE_ABSTENTION instead.
@@ -324,24 +457,39 @@ async def handle_query(
     if direct_answer is not None:
         answer = direct_answer
         lc["direct_sql_response"] = True
+        if ev is not None:
+            ev.skipped_generation("direct_sql_answer")
     else:
         if tool == "hybrid" or (sql_result and sql_result.get("rows")):
-            prompt = build_hybrid_prompt(query, chunks, sql_result)
+            rendered = render_hybrid_prompt(query, chunks, sql_result)
         else:
-            prompt = build_vector_rag_prompt(query, chunks)
+            rendered = render_vector_rag_prompt(query, chunks)
+        prompt = rendered.prompt
+        if ev is not None:
+            ev.generation_prompt_built = True
+            if ev.capture_generation_contexts is True:
+                # The exact blocks inserted into `prompt`, not a re-rendering.
+                ev.generation_contexts = list(rendered.context_blocks)
 
         t0 = time.monotonic()
         use_cloud = complexity == "complex" or tool == "hybrid"
 
         def _call() -> object:
             if use_cloud and settings.openrouter_api_key:
+                if ev is not None:
+                    ev.ran("generation")
+                    ev.models["generation"] = settings.cloud_model
                 return generate_cloud(
                     prompt=prompt,
                     model=settings.cloud_model,
                     api_key=settings.openrouter_api_key,
                     base_url=settings.openrouter_base_url,
                 )
-            return generate_local(prompt=prompt, config=settings.local_llm())
+            local_config = settings.local_llm()
+            if ev is not None:
+                ev.ran("generation")
+                ev.models["generation"] = local_config.model
+            return generate_local(prompt=prompt, config=local_config)
 
         async def _generate() -> str:
             operation = _call()
@@ -441,6 +589,7 @@ async def handle_query(
                     api_key=settings.openrouter_api_key,
                     base_url=settings.openrouter_base_url,
                     token_budget=settings.token_budget_per_query,
+                    **_gate_recorder_kwargs(ev, "alignment_gate"),
                 ),
                 timeout=ALIGNMENT_TIMEOUT_S,
             )
@@ -476,6 +625,7 @@ async def handle_query(
                         model=settings.gate_model,
                         api_key=settings.openrouter_api_key,
                         base_url=settings.openrouter_base_url,
+                        **_gate_recorder_kwargs(ev, "faithfulness_gate"),
                     ),
                     timeout=FAITHFULNESS_TIMEOUT_S,
                 )

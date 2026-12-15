@@ -405,13 +405,16 @@ async def test_empty_results_returns_insufficient_context(settings, tracer, cach
         "Westbrook Demo Club in the provided context.",
         "I'm unable to provide the price of a schooner of beer at Westbrook Demo Club as the "
         "information is not included in the provided context.",
-        "The price of a schooner of beer at Westbrook Demo Club is not provided in the given context.",
+        "The price of a schooner of beer at Westbrook Demo Club is not provided "
+        "in the given context.",
         "No information about a dress code for entry to Westbrook Demo Club is "
         "provided in the given context.",
         "I cannot find information about the cost to book a function room at "
         "Westbrook Demo Club in the provided context.",
-        "The provided context does not contain information about when Westbrook Demo Club was founded.",
-        "The provided context does not include information about when Westbrook Demo Club was founded.",
+        "The provided context does not contain information about when Westbrook "
+        "Demo Club was founded.",
+        "The provided context does not include information about when Westbrook "
+        "Demo Club was founded.",
         "No information provided in the given context about a dress code for entry to "
         "Westbrook Demo Club.",
         "No information provided about a dress code for entry to Westbrook Demo Club in the "
@@ -752,7 +755,9 @@ async def _run_with_raw_reply(settings, tracer, cache, raw: str):
         patch(_GATE, return_value=_PASSED),
         patch.object(cache, "set", AsyncMock()) as cache_set,
     ):
-        result = await handle_query("What is minimum staffing?", AsyncMock(), settings, tracer, cache)
+        result = await handle_query(
+            "What is minimum staffing?", AsyncMock(), settings, tracer, cache
+        )
     return result, cache_set
 
 
@@ -779,3 +784,586 @@ async def test_bare_json_reply_is_delivered_and_cached(settings, tracer, cache):
     assert result["answer"] == "The answer is 5 staff."
     assert len(result["citations"]) >= 1
     cache_set.assert_awaited_once()
+
+
+# --- Evaluation-only evidence (EvalEvidence) ----------------------------------
+#
+# handle_query fills an EvalEvidence sink only when one is passed. These tests
+# pin that the sink never changes the response or the cache payload, records
+# only the stages/models that actually ran, and captures the exact context
+# blocks of the prompt supplied to generation, and only on explicit opt-in.
+#
+# Gate model ids come only from the gates' own `chat` call boundary, so the
+# default helpers below run the REAL alignment and faithfulness gates with just
+# their `chat` mocked (and a fake key so they reach it). Passing `align=`/`gate=`
+# instead mocks the whole gate function with a fixed outcome: no `chat` call
+# happens, so no gate model may be recorded whatever that outcome says.
+
+import asyncio  # noqa: E402
+import inspect  # noqa: E402
+
+from src.generation import query_handler as _qh  # noqa: E402
+from src.generation.query_handler import EvalEvidence  # noqa: E402
+
+_ALIGN_CHAT = "src.generation.alignment_gate.chat"
+_GATE_CHAT = "src.generation.faithfulness_gate.chat"
+_FAKE_KEY = "test-key-not-real"
+
+_LONG_CHUNK = "Minimum staffing at Westbrook on 2026-01-01 is 5 licensed staff. " * 8
+_VOLATILE = ("trace_id", "latency_ms", "latency_components")
+
+
+def _stable(payload: dict) -> dict:
+    return {k: v for k, v in payload.items() if k not in _VOLATILE}
+
+
+def _gate_patches(align=None, gate=None, align_chat=None, gate_chat=None):
+    """Real gates with only `chat` mocked, unless a whole-gate outcome is given."""
+    return (
+        patch(_ALIGN, return_value=align) if align is not None
+        else patch(_ALIGN_CHAT, align_chat or AsyncMock(return_value="yes")),
+        patch(_GATE, return_value=gate) if gate is not None
+        else patch(_GATE_CHAT, gate_chat or AsyncMock(return_value="yes")),
+    )
+
+
+def _vector_patches(chunk: dict, local=None, **gates):
+    return (
+        patch("src.generation.query_handler.classify_intent",
+              return_value={"tool": "vector_search", "complexity": "simple"}),
+        patch("src.generation.query_handler.vector_search_pipeline", return_value=(
+            [chunk], {"models": {"query_expansion": "small/x", "embedding": "emb/y"}},
+        )),
+        patch("src.generation.query_handler.generate_local",
+              return_value=_wire("Minimum staffing is 5.")) if local is None else local,
+        *_gate_patches(**gates),
+    )
+
+
+def _keyed(settings):
+    return settings.model_copy(update={"openrouter_api_key": _FAKE_KEY})
+
+
+async def _run_vector(settings, tracer, chunk, evidence=None, *, keyed=True, **kwargs):
+    cache = MagicMock()
+    cache.get = AsyncMock(return_value=None)
+    cache.set = AsyncMock()
+    patches = _vector_patches(chunk, **kwargs)
+    run_settings = _keyed(settings) if keyed else settings
+    with patches[0], patches[1], patches[2] as local, patches[3] as align, patches[4] as gate:
+        extra = {} if evidence is None else {"eval_evidence": evidence}
+        result = await handle_query(
+            "What is minimum staffing?", AsyncMock(), run_settings, tracer, cache, **extra
+        )
+    _run_vector.align, _run_vector.gate = align, gate
+    return result, cache, local
+
+
+def test_eval_evidence_is_keyword_only_and_off_by_default() -> None:
+    param = inspect.signature(handle_query).parameters["eval_evidence"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert param.default is None
+    assert EvalEvidence().capture_generation_contexts is False
+
+
+@pytest.mark.asyncio
+async def test_eval_evidence_never_changes_response_or_cache_payload(settings, tracer):
+    chunk = _make_chunk(content=_LONG_CHUNK)
+    plain, plain_cache, _ = await _run_vector(settings, tracer, chunk)
+    evidence = EvalEvidence(capture_generation_contexts=True)
+    captured, captured_cache, _ = await _run_vector(settings, tracer, chunk, evidence)
+
+    assert set(captured) == set(plain)
+    assert _stable(captured) == _stable(plain)
+    plain_cache.set.assert_awaited_once()
+    captured_cache.set.assert_awaited_once()
+    plain_payload = plain_cache.set.await_args.args[1]
+    cached_payload = captured_cache.set.await_args.args[1]
+    assert set(cached_payload) == set(plain_payload)
+    assert _stable(cached_payload) == _stable(plain_payload)
+    # Evidence exists, yet none of it leaked into the response or the cache.
+    assert evidence.generation_contexts and evidence.models
+    for payload in (captured, cached_payload):
+        text = repr(payload)
+        assert _LONG_CHUNK not in text
+        assert "generation_contexts" not in text and "eval_evidence" not in text
+        assert "models" not in payload and "stages" not in payload
+
+
+@pytest.mark.asyncio
+async def test_default_evidence_records_models_without_capturing_contexts(settings, tracer):
+    evidence = EvalEvidence()
+    await _run_vector(settings, tracer, _make_chunk(), evidence)
+
+    assert evidence.cache_hit is False
+    assert evidence.generation_prompt_built is True
+    assert evidence.generation_contexts is None  # lightweight metadata only
+    assert evidence.stages == [
+        "router", "retrieval", "generation", "alignment_gate", "faithfulness_gate",
+    ]
+    local = settings.local_llm()
+    assert evidence.models == {
+        "router": settings.local_llm(settings.router_model).model,
+        "query_expansion": "small/x",
+        "embedding": "emb/y",
+        "generation": local.model,
+        "alignment_gate": settings.gate_model,
+        "faithfulness_gate": settings.gate_model,
+    }
+    assert evidence.generation_skipped_reason is None
+
+
+@pytest.mark.asyncio
+async def test_captured_contexts_are_verbatim_blocks_of_the_generation_prompt(settings, tracer):
+    chunk = _make_chunk(content=_LONG_CHUNK)
+    evidence = EvalEvidence(capture_generation_contexts=True)
+    _, _, local = await _run_vector(settings, tracer, chunk, evidence)
+
+    supplied_prompt = local.call_args.kwargs["prompt"]
+    assert evidence.generation_contexts, "full capture recorded no contexts"
+    for block in evidence.generation_contexts:
+        assert block in supplied_prompt
+    # The metadata the generator saw (date/venue/shift/page) is part of the
+    # evidence, not just the chunk body.
+    (block,) = evidence.generation_contexts
+    assert block.startswith(
+        "[1] doc_type=compliance venue=Westbrook date=2026-01-01 shift_id=None page=1\n"
+    )
+    assert block.endswith(_LONG_CHUNK)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_capture_includes_sql_table_and_document_blocks(settings, tracer, cache):
+    rows = [{"shift_id": "SH-003", "staff_count": 4}]
+    sql_result = {
+        "rows": rows, "sql_used": "SELECT shift_id, staff_count FROM v_staffing",
+        "view_names": ["v_staffing"], "trace_id": "t",
+        "latency": {"candidate_llm_calls": [
+            {"model": "openai/gpt-oss-120b", "phase": "primary"},
+            {"model": "qwen/qwen3-30b-a3b-instruct-2507", "phase": "fallback"},
+        ]},
+    }
+    evidence = EvalEvidence(capture_generation_contexts=True)
+    with (
+        patch("src.generation.query_handler.classify_intent",
+              return_value={"tool": "hybrid", "complexity": "complex"}),
+        patch("src.generation.query_handler.vector_search_pipeline",
+              return_value=([_make_chunk()], {})),
+        patch("src.generation.query_handler.embed_query", return_value=[0.1] * 384),
+        patch("src.generation.query_handler.find_relevant_views", return_value=[]),
+        patch("src.generation.query_handler.text_to_sql_tool", return_value=sql_result),
+        patch("src.generation.query_handler.generate_local",
+              return_value=_wire("SH-003 had 4 staff.")) as local,
+        patch(_ALIGN, return_value=_ALIGNED),
+        patch(_GATE, return_value=_PASSED),
+    ):
+        await handle_query(
+            "How many staff on SH-003?", AsyncMock(), settings, tracer, cache,
+            eval_evidence=evidence,
+        )
+
+    prompt = local.call_args.kwargs["prompt"]
+    sql_block, doc_block = evidence.generation_contexts
+    assert sql_block.startswith("## Database Result (SQL)\nshift_id | staff_count\n--- | ---\n")
+    assert doc_block.startswith("[1] doc_type=compliance venue=Westbrook date=2026-01-01 page=1")
+    assert sql_block in prompt and doc_block in prompt
+    assert evidence.models["sql_candidate"] == [
+        "openai/gpt-oss-120b", "qwen/qwen3-30b-a3b-instruct-2507",
+    ]
+    assert evidence.models["embedding"] == settings.embedding_model
+    assert evidence.stages[:4] == ["router", "retrieval", "sql_schema_linking", "sql"]
+
+
+@pytest.mark.asyncio
+async def test_direct_sql_answer_records_no_generation_model(settings, tracer, cache):
+    sql_result = {
+        "rows": [{"staff_count": 17}], "sql_used": "SELECT staff_count FROM v",
+        "view_names": ["v"], "trace_id": "t",
+        "latency": {"candidate_llm_calls": [{"model": "openai/gpt-oss-120b"}]},
+    }
+    evidence = EvalEvidence(capture_generation_contexts=True)
+    align_patch, gate_patch = _gate_patches()
+    with (
+        patch("src.generation.query_handler.classify_intent",
+              return_value={"tool": "text_to_sql", "complexity": "simple"}),
+        patch("src.generation.query_handler.embed_query", return_value=[0.1] * 384),
+        patch("src.generation.query_handler.find_relevant_views", return_value=[]),
+        patch("src.generation.query_handler.text_to_sql_tool", return_value=sql_result),
+        patch("src.generation.query_handler.generate_local") as local,
+        patch("src.generation.query_handler.generate_cloud") as cloud,
+        align_patch,
+        gate_patch,
+    ):
+        result = await handle_query(
+            "How many staff?", AsyncMock(), _keyed(settings), tracer, cache,
+            eval_evidence=evidence,
+        )
+
+    assert result["answer"] == "Staff count: 17."
+    local.assert_not_called()
+    cloud.assert_not_called()
+    assert "generation" not in evidence.stages and "generation" not in evidence.models
+    assert evidence.generation_skipped_reason == "direct_sql_answer"
+    assert evidence.generation_prompt_built is False
+    assert evidence.generation_contexts is None
+    assert evidence.models["sql_candidate"] == ["openai/gpt-oss-120b"]
+    # Both gates still judged the direct answer, through their chat boundary.
+    assert evidence.models["alignment_gate"] == settings.gate_model
+    assert evidence.models["faithfulness_gate"] == settings.gate_model
+
+
+@pytest.mark.asyncio
+async def test_no_context_records_no_generation_or_gate_models(settings, tracer, cache):
+    evidence = EvalEvidence()
+    with (
+        patch("src.generation.query_handler.classify_intent",
+              return_value={"tool": "vector_search", "complexity": "simple"}),
+        patch("src.generation.query_handler.vector_search_pipeline", return_value=([], {})),
+        patch(_ALIGN) as align,
+        patch(_GATE) as gate,
+    ):
+        result = await handle_query(
+            "Unknown?", AsyncMock(), settings, tracer, cache, eval_evidence=evidence,
+        )
+    assert result["faithfulness_gate"]["outcome"] == "skipped_no_context"
+    align.assert_not_called()
+    gate.assert_not_called()
+    assert evidence.stages == ["router", "retrieval"]
+    assert set(evidence.models) == {"router"}  # the patched pipeline reported no models
+    assert evidence.generation_skipped_reason == "no_context"
+    assert evidence.generation_prompt_built is False
+
+
+@pytest.mark.asyncio
+async def test_schema_guard_records_no_sql_candidate_model(settings, tracer, cache):
+    guarded = {
+        "rows": [], "sql_used": None, "view_names": [], "trace_id": "t",
+        "schema_status": "unsupported_by_schema",
+        "missing_schema": [{"kind": "field", "name": "x", "detail": "No view has x."}],
+        "explanation": "No view has x.",
+        "latency": {"candidate_llm_calls": [], "attempts": []},
+    }
+    evidence = EvalEvidence()
+    with (
+        patch("src.generation.query_handler.classify_intent",
+              return_value={"tool": "text_to_sql", "complexity": "simple"}),
+        patch("src.generation.query_handler.embed_query", return_value=[0.1] * 384),
+        patch("src.generation.query_handler.find_relevant_views", return_value=[]),
+        patch("src.generation.query_handler.text_to_sql_tool", return_value=guarded),
+    ):
+        await handle_query("x?", AsyncMock(), settings, tracer, cache, eval_evidence=evidence)
+    assert "sql_candidate" not in evidence.models
+    assert "generation" not in evidence.models
+    assert evidence.stages == ["router", "sql_schema_linking", "sql"]
+    assert evidence.generation_skipped_reason == "schema_guard"
+
+
+_GATE_STAGES = ("alignment_gate", "faithfulness_gate")
+
+
+def _assert_gate_absent(evidence: EvalEvidence, stage: str) -> None:
+    """A gate that never crossed its `chat` boundary is claimed nowhere."""
+    assert stage not in evidence.stages
+    assert stage not in evidence.models
+
+
+def _assert_gate_present(evidence: EvalEvidence, stage: str, model: str) -> None:
+    assert stage in evidence.stages
+    assert evidence.models[stage] == model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "alignment",
+    [
+        AlignmentDecision("passed"),
+        AlignmentDecision("rejected", "semantic_mismatch"),
+        AlignmentDecision("judge_error", "unknown", "RuntimeError"),
+        AlignmentDecision("rejected", "date_mismatch"),
+        AlignmentDecision("indeterminate", "unknown"),
+    ],
+)
+async def test_alignment_outcome_never_implies_a_model_call(settings, tracer, alignment):
+    """A gate function that never reached `chat` claims no stage or model, whatever it returns."""
+    evidence = EvalEvidence()
+    gate_chat = AsyncMock(return_value="yes")
+    await _run_vector(settings, tracer, _make_chunk(), evidence, align=alignment,
+                      gate_chat=gate_chat)
+    _assert_gate_absent(evidence, "alignment_gate")
+    if alignment.passed:  # faithfulness ran for real and crossed its boundary
+        gate_chat.assert_awaited_once()
+        _assert_gate_present(evidence, "faithfulness_gate", settings.gate_model)
+    else:  # a failed alignment skips the faithfulness gate entirely
+        gate_chat.assert_not_awaited()
+        _assert_gate_absent(evidence, "faithfulness_gate")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decision",
+    [
+        GateDecision("passed"),
+        GateDecision("rejected"),
+        GateDecision("judge_error", "RuntimeError"),
+        GateDecision("skipped_no_api_key"),
+    ],
+)
+async def test_faithfulness_outcome_never_implies_a_model_call(settings, tracer, decision):
+    evidence = EvalEvidence()
+    await _run_vector(settings, tracer, _make_chunk(), evidence, gate=decision)
+    _assert_gate_absent(evidence, "faithfulness_gate")
+    _assert_gate_present(evidence, "alignment_gate", settings.gate_model)  # real, called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chat", "outcome"),
+    [
+        (AsyncMock(return_value="yes"), {"outcome": "passed"}),
+        (AsyncMock(return_value="no"), {"outcome": "rejected", "reason": "semantic_mismatch"}),
+        (AsyncMock(return_value="maybe"), {"outcome": "indeterminate", "reason": "unknown"}),
+        (AsyncMock(side_effect=RuntimeError("provider down")),
+         {"outcome": "judge_error", "reason": "unknown", "exception_class": "RuntimeError"}),
+    ],
+)
+async def test_alignment_model_is_recorded_at_the_chat_boundary(settings, tracer, chat, outcome):
+    """Recorded once the call is issued, including when the provider then raises."""
+    evidence = EvalEvidence()
+    result, _, _ = await _run_vector(settings, tracer, _make_chunk(), evidence, align_chat=chat)
+    chat.assert_awaited_once()
+    assert result["alignment_gate"] == outcome
+    _assert_gate_present(evidence, "alignment_gate", settings.gate_model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chat", "outcome"),
+    [
+        (AsyncMock(return_value="yes"), {"outcome": "passed"}),
+        (AsyncMock(return_value="no"), {"outcome": "rejected"}),
+        (AsyncMock(side_effect=ConnectionError("refused")),
+         {"outcome": "judge_error", "exception_class": "ConnectionError"}),
+    ],
+)
+async def test_faithfulness_model_is_recorded_at_the_chat_boundary(
+    settings, tracer, chat, outcome
+):
+    evidence = EvalEvidence()
+    result, _, _ = await _run_vector(settings, tracer, _make_chunk(), evidence, gate_chat=chat)
+    chat.assert_awaited_once()
+    assert result["faithfulness_gate"] == outcome
+    _assert_gate_present(evidence, "faithfulness_gate", settings.gate_model)
+    _assert_gate_present(evidence, "alignment_gate", settings.gate_model)
+
+
+@pytest.mark.asyncio
+async def test_gates_without_a_key_never_reach_chat_or_claim_a_stage(settings, tracer):
+    evidence = EvalEvidence()
+    align_chat, gate_chat = AsyncMock(return_value="yes"), AsyncMock(return_value="yes")
+    result, _, _ = await _run_vector(settings, tracer, _make_chunk(), evidence, keyed=False,
+                                     align_chat=align_chat, gate_chat=gate_chat)
+    align_chat.assert_not_awaited()
+    gate_chat.assert_not_awaited()
+    assert result["alignment_gate"]["outcome"] == "indeterminate"
+    for stage in _GATE_STAGES:
+        _assert_gate_absent(evidence, stage)
+    assert evidence.stages == ["router", "retrieval", "generation"]
+
+
+@pytest.mark.asyncio
+async def test_deterministic_alignment_rejection_claims_no_gate_stage(settings, tracer, cache):
+    """A caller filter the SQL row contradicts is rejected before the judge's `chat`."""
+    sql_result = {
+        "rows": [{"shift_id": "SH-003", "staff_count": 4}],
+        "sql_used": "SELECT shift_id, staff_count FROM v_staffing",
+        "view_names": ["v_staffing"], "trace_id": "t",
+        "latency": {"candidate_llm_calls": [{"model": "openai/gpt-oss-120b"}]},
+    }
+    evidence = EvalEvidence()
+    align_chat, gate_chat = AsyncMock(return_value="yes"), AsyncMock(return_value="yes")
+    with (
+        patch("src.generation.query_handler.classify_intent",
+              return_value={"tool": "text_to_sql", "complexity": "simple"}),
+        patch("src.generation.query_handler.embed_query", return_value=[0.1] * 384),
+        patch("src.generation.query_handler.find_relevant_views", return_value=[]),
+        patch("src.generation.query_handler.text_to_sql_tool", return_value=sql_result),
+        patch("src.generation.query_handler.generate_local",
+              return_value=_wire("SH-003 had 4 staff.")),
+        patch(_ALIGN_CHAT, align_chat),
+        patch(_GATE_CHAT, gate_chat),
+    ):
+        result = await handle_query(
+            "How many staff on the shift?", AsyncMock(), _keyed(settings), tracer, cache,
+            filters={"shift_id": "SH-999"}, eval_evidence=evidence,
+        )
+    assert result["alignment_gate"] == {"outcome": "rejected", "reason": "filter_mismatch"}
+    align_chat.assert_not_awaited()
+    gate_chat.assert_not_awaited()
+    for stage in _GATE_STAGES:
+        _assert_gate_absent(evidence, stage)
+    assert evidence.models["sql_candidate"] == ["openai/gpt-oss-120b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunk", "budget"),
+    [
+        # No content and no provenance metadata: nothing to show the judge.
+        ({"content": "", "rerank_score": 0.85, "score": 0.85, "content_hash": "e"}, None),
+        # Evidence longer than the budget: judging a cut picture fails closed.
+        (None, 4),
+    ],
+    ids=["empty_evidence", "truncated_evidence"],
+)
+async def test_indeterminate_alignment_before_chat_claims_no_gate_stage(
+    settings, tracer, chunk, budget
+):
+    run_settings = settings if budget is None else settings.model_copy(
+        update={"token_budget_per_query": budget}
+    )
+    evidence = EvalEvidence()
+    align_chat, gate_chat = AsyncMock(return_value="yes"), AsyncMock(return_value="yes")
+    result, _, _ = await _run_vector(
+        run_settings, tracer, chunk or _make_chunk(content=_LONG_CHUNK), evidence,
+        align_chat=align_chat, gate_chat=gate_chat,
+    )
+    assert result["alignment_gate"] == {"outcome": "indeterminate", "reason": "unknown"}
+    align_chat.assert_not_awaited()
+    gate_chat.assert_not_awaited()
+    for stage in _GATE_STAGES:
+        _assert_gate_absent(evidence, stage)
+    assert "generation" in evidence.stages
+
+
+@pytest.mark.asyncio
+async def test_faithfulness_skipped_before_chat_claims_only_alignment(settings, tracer):
+    """Alignment sees the chunk's provenance metadata and calls its judge;
+    faithfulness renders content only, finds none, and skips before `chat`."""
+    metadata_only = {**_make_chunk(content=""), "chunk_id": "c-1"}
+    evidence = EvalEvidence()
+    align_chat, gate_chat = AsyncMock(return_value="yes"), AsyncMock(return_value="yes")
+    result, _, _ = await _run_vector(settings, tracer, metadata_only, evidence,
+                                     align_chat=align_chat, gate_chat=gate_chat)
+    align_chat.assert_awaited_once()
+    gate_chat.assert_not_awaited()
+    assert result["alignment_gate"] == {"outcome": "passed"}
+    assert result["faithfulness_gate"]["outcome"] == "skipped_no_context"
+    _assert_gate_present(evidence, "alignment_gate", settings.gate_model)
+    _assert_gate_absent(evidence, "faithfulness_gate")
+    assert evidence.stages == ["router", "retrieval", "generation", "alignment_gate"]
+
+
+async def _hang(*args, **kwargs):
+    await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_alignment_timeout_after_the_chat_boundary_still_records_the_model(
+    settings, tracer, monkeypatch
+):
+    monkeypatch.setattr(_qh, "ALIGNMENT_TIMEOUT_S", 0.05)
+    evidence = EvalEvidence()
+    chat = AsyncMock(side_effect=_hang)
+    result, _, _ = await _run_vector(settings, tracer, _make_chunk(), evidence, align_chat=chat)
+    chat.assert_awaited_once()
+    assert result["alignment_gate"]["outcome"] == "timeout"
+    _assert_gate_present(evidence, "alignment_gate", settings.gate_model)
+    _assert_gate_absent(evidence, "faithfulness_gate")
+
+
+@pytest.mark.asyncio
+async def test_faithfulness_timeout_after_the_chat_boundary_still_records_the_model(
+    settings, tracer, monkeypatch
+):
+    monkeypatch.setattr(_qh, "FAITHFULNESS_TIMEOUT_S", 0.05)
+    evidence = EvalEvidence()
+    chat = AsyncMock(side_effect=_hang)
+    result, _, _ = await _run_vector(settings, tracer, _make_chunk(), evidence, gate_chat=chat)
+    chat.assert_awaited_once()
+    assert result["faithfulness_gate"]["outcome"] == "timeout"
+    _assert_gate_present(evidence, "faithfulness_gate", settings.gate_model)
+
+
+@pytest.mark.asyncio
+async def test_without_evidence_the_gates_are_called_exactly_as_before(settings, tracer):
+    """Default-off: no recorder argument is passed, so product calls are unchanged."""
+    await _run_vector(settings, tracer, _make_chunk(), align=_ALIGNED, gate=_PASSED)
+    assert "call_recorder" not in _run_vector.align.await_args.kwargs
+    assert "call_recorder" not in _run_vector.gate.await_args.kwargs
+
+    evidence = EvalEvidence()
+    await _run_vector(settings, tracer, _make_chunk(), evidence, align=_ALIGNED, gate=_PASSED)
+    assert callable(_run_vector.align.await_args.kwargs["call_recorder"])
+    assert callable(_run_vector.gate.await_args.kwargs["call_recorder"])
+
+
+@pytest.mark.asyncio
+async def test_gate_recording_never_changes_response_or_cache_payload(settings, tracer):
+    plain, plain_cache, _ = await _run_vector(settings, tracer, _make_chunk())
+    evidence = EvalEvidence()
+    recorded, recorded_cache, _ = await _run_vector(settings, tracer, _make_chunk(), evidence)
+    assert evidence.models["alignment_gate"] and evidence.models["faithfulness_gate"]
+    assert _stable(recorded) == _stable(plain)
+    assert _stable(recorded_cache.set.await_args.args[1]) == _stable(
+        plain_cache.set.await_args.args[1]
+    )
+
+
+@pytest.mark.asyncio
+async def test_cloud_generation_records_the_cloud_model(tracer, cache):
+    settings = Settings(
+        openrouter_api_key="test-key-not-real", semantic_cache_url="",
+        db_url="sqlite+aiosqlite:///./operational.db",
+    )
+    evidence = EvalEvidence()
+    with (
+        patch("src.generation.query_handler.classify_intent",
+              return_value={"tool": "vector_search", "complexity": "complex"}),
+        patch("src.generation.query_handler.vector_search_pipeline",
+              return_value=([_make_chunk()], {})),
+        patch("src.generation.query_handler.generate_cloud",
+              return_value=_wire("Minimum staffing is 5.")),
+        patch("src.generation.query_handler.generate_local") as local,
+        patch(_ALIGN, return_value=_ALIGNED),
+        patch(_GATE, return_value=_PASSED),
+    ):
+        await handle_query("q?", AsyncMock(), settings, tracer, cache, eval_evidence=evidence)
+    local.assert_not_called()
+    assert evidence.models["generation"] == settings.cloud_model
+
+
+@pytest.mark.asyncio
+async def test_cache_hit_evidence_claims_no_stage(settings, tracer):
+    cache = SemanticCache("", settings.embedding_model)
+    cached_resp = {
+        "answer": "cached answer", "citations": [], "abstained": False,
+        "trace_id": "cached-trace", "route": "simple", "tool": "vector_search",
+        "latency_ms": 10.0,
+    }
+    evidence = EvalEvidence(capture_generation_contexts=True)
+    with patch.object(cache, "get", return_value=cached_resp):
+        result = await handle_query(
+            "same query again", AsyncMock(), settings, tracer, cache, eval_evidence=evidence,
+        )
+    assert result == cached_resp
+    assert evidence.cache_hit is True
+    assert evidence.generation_skipped_reason == "cache_hit"
+    assert evidence.stages == [] and evidence.models == {}
+    assert evidence.generation_contexts is None
+
+
+@pytest.mark.asyncio
+async def test_public_query_route_never_requests_eval_evidence() -> None:
+    response_body = {
+        "answer": "ok", "citations": [], "trace_id": "t", "route": "simple",
+        "tool": "vector_search", "latency_ms": 1.0, "abstained": False,
+    }
+    with patch(
+        "src.generation.query_handler.handle_query", new=AsyncMock(return_value=response_body)
+    ) as handler:
+        response = await query_route(MagicMock(), QueryRequest(query="q?"), MagicMock())
+    assert "eval_evidence" not in handler.await_args.kwargs
+    assert set(response.model_dump(exclude_none=True)) == {
+        "answer", "vector_citations", "sql_citations", "trace_id", "route", "tool",
+        "latency_ms",
+    }

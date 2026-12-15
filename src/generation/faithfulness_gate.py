@@ -8,7 +8,7 @@ timeout only, the exception class name. Never the exception text or judge output
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from src.llm_client import chat
 from src.observability.metrics import (
@@ -89,6 +89,8 @@ async def check_faithfulness(
     model: str,
     api_key: str,
     base_url: str,
+    *,
+    call_recorder: Callable[[str], None] | None = None,
 ) -> GateDecision:
     """Ask the judge whether every claim in the answer is supported by the evidence.
 
@@ -101,6 +103,12 @@ async def check_faithfulness(
         model: OpenRouter model id for the judge.
         api_key: OpenRouter API key; if empty the judge cannot run.
         base_url: OpenAI-compatible base URL.
+        call_recorder: internal, evaluation-only hook (default None, which
+            records nothing and changes nothing). Receives the resolved judge
+            model id at the `chat` call boundary, immediately before the
+            provider call is issued, so a provider exception or an outer
+            timeout after that point still leaves the attempted model
+            recorded; a skipped judge records nothing.
 
     Returns:
         A GateDecision. Missing key, missing evidence, and judge errors never pass.
@@ -118,6 +126,8 @@ async def check_faithfulness(
         + "\n\nIs every claim in the answer directly supported by the context above? "
         "Reply with exactly one word: yes or no."
     )
+    if call_recorder is not None:
+        call_recorder(model)
     try:
         raw = await chat(
             prompt=prompt,

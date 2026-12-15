@@ -101,7 +101,10 @@ async def vector_search_pipeline(
          when context is accepted or the token budget is exhausted.
       4. Record Prometheus metrics and log a Langfuse span.
 
-    Returns (chunks, metadata_dict).
+    Returns (chunks, metadata_dict). ``metadata_dict["models"]`` maps each
+    retrieval stage that actually issued a model call (query_expansion,
+    embedding, retrieval_grader) to its resolved model id; a stage that never
+    ran is absent. It is internal metadata, never part of a public response.
     """
     t0 = time.monotonic()
     current_query = query
@@ -110,12 +113,18 @@ async def vector_search_pipeline(
     iterations = 0
     retrieval_ms = 0.0
     reranking_ms = 0.0
+    # Resolved once, exactly as expand_query/_grade_chunks resolve it below.
+    small_model = settings.local_llm().model
+    models: dict[str, str] = {}
 
     for iteration in range(max(1, settings.max_retrieval_iterations)):
         iterations = iteration + 1
         retrieval_started = time.monotonic()
         candidates = await _expand_and_search(current_query, client, settings, filters)
         retrieval_ms += (time.monotonic() - retrieval_started) * 1000
+        # _expand_and_search always calls expand_query, then embeds each expansion.
+        models["query_expansion"] = small_model
+        models["embedding"] = settings.embedding_model
         reranking_started = time.monotonic()
         chunks = await rerank(
             query=current_query,
@@ -130,6 +139,7 @@ async def vector_search_pipeline(
             break
 
         accepted, sufficient = await _grade_chunks(current_query, chunks, settings)
+        models["retrieval_grader"] = small_model
         tokens_used += len(chunks) * 250  # ~250 tokens per grader prompt
 
         if tokens_used >= settings.token_budget_per_query or sufficient:
@@ -168,4 +178,5 @@ async def vector_search_pipeline(
         "final_query": current_query,
         "retrieval_ms": round(retrieval_ms, 2),
         "reranking_ms": round(reranking_ms, 2),
+        "models": models,
     }

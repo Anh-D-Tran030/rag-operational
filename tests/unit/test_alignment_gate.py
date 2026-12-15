@@ -242,3 +242,97 @@ def test_decision_as_dict_never_leaks_evidence_or_raw_judge_output():
     decision = AlignmentDecision("rejected", "semantic_mismatch")
     assert decision.as_dict() == {"outcome": "rejected", "reason": "semantic_mismatch"}
     assert set(decision.as_dict()) == {"outcome", "reason"}
+
+
+# --- Evaluation-only call recorder (default None) --------------------------------
+#
+# The recorder is invoked at the `chat` call boundary with the resolved model id:
+# once the provider call is issued (even if it then raises or is cancelled), and
+# never on a path that returns before the judge.
+
+_VECTOR_ARGS = dict(
+    query="What does the evacuation procedure say about assembly points?",
+    answer="Two assembly points are named.",
+    chunks=[{"content": "The evacuation procedure names two assembly points."}],
+)
+
+
+def test_call_recorder_is_keyword_only_and_defaults_to_none():
+    import inspect
+
+    param = inspect.signature(check_alignment).parameters["call_recorder"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert param.default is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["yes", "no", "perhaps"])
+async def test_recorder_receives_the_model_when_the_judge_is_called(reply):
+    recorded: list[str] = []
+    with patch("src.generation.alignment_gate.chat", AsyncMock(return_value=reply)) as chat:
+        await _check(**_VECTOR_ARGS, call_recorder=recorded.append)
+    chat.assert_awaited_once()
+    assert recorded == [_MODEL]
+
+
+@pytest.mark.asyncio
+async def test_recorder_runs_before_chat_so_a_provider_exception_keeps_the_record():
+    order: list[str] = []
+
+    async def failing_chat(**kwargs):
+        order.append("chat")
+        raise RuntimeError("provider down")
+
+    with patch("src.generation.alignment_gate.chat", failing_chat):
+        decision = await _check(
+            **_VECTOR_ARGS, call_recorder=lambda model: order.append(f"record:{model}")
+        )
+    assert decision == AlignmentDecision("judge_error", "unknown", "RuntimeError")
+    assert order == [f"record:{_MODEL}", "chat"]
+
+
+@pytest.mark.asyncio
+async def test_recorder_keeps_the_record_when_chat_is_cancelled():
+    import asyncio
+
+    recorded: list[str] = []
+
+    async def hanging_chat(**kwargs):
+        await asyncio.Event().wait()
+
+    with patch("src.generation.alignment_gate.chat", hanging_chat):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                _check(**_VECTOR_ARGS, call_recorder=recorded.append), timeout=0.05
+            )
+    assert recorded == [_MODEL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # hard-constraint rejection
+        dict(sql_result=_sql([{"venue": "Westbrook Demo Club", "date": "2026-05-24",
+                               "role": "security"}])),
+        # no key
+        dict(_VECTOR_ARGS, api_key=""),
+        # no evidence at all
+        dict(),
+    ],
+)
+async def test_recorder_is_not_called_when_the_judge_is_never_reached(kwargs):
+    recorded: list[str] = []
+    with patch("src.generation.alignment_gate.chat", AsyncMock(return_value="yes")) as chat:
+        await _check(**kwargs, call_recorder=recorded.append)
+    chat.assert_not_awaited()
+    assert recorded == []
+
+
+@pytest.mark.asyncio
+async def test_no_recorder_leaves_the_decision_unchanged():
+    with patch("src.generation.alignment_gate.chat", AsyncMock(return_value="yes")) as chat:
+        plain = await _check(**_VECTOR_ARGS)
+        recorded = await _check(**_VECTOR_ARGS, call_recorder=lambda model: None)
+    assert plain == recorded == AlignmentDecision("passed")
+    assert chat.await_args_list[0] == chat.await_args_list[1]
